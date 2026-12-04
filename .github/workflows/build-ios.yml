@@ -1,0 +1,204 @@
+name: Build iOS IPA (quiz)
+
+# 用法：
+#  1) 在仓库 Actions 页手动 Run workflow
+#  2) 构建完成后在 Artifacts 下载 dq-quiz-unsigned-ipa
+#  3) 用 LCSign / Sideloadly / AltStore 签名安装
+#
+# 本地没有 macOS 也能出 ipa：GitHub 提供 macos runner。
+
+on:
+  workflow_dispatch:
+    inputs:
+      bundle_id:
+        description: 'Bundle Identifier'
+        required: false
+        default: 'com.lin.dqquiz'
+      display_name:
+        description: 'App 显示名'
+        required: false
+        default: '电气刷题'
+  push:
+    paths:
+      - 'project.zip'
+      - '.github/workflows/**'
+
+env:
+  FLUTTER_VERSION: '3.24.5'
+
+jobs:
+  build-ipa:
+    name: Build unsigned IPA
+    runs-on: macos-14
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          cache: true
+
+      - name: Toolchain info
+        run: |
+          flutter --version
+          xcodebuild -version
+          ruby --version
+
+      - name: Unpack project.zip if present
+        run: |
+          set -euo pipefail
+          if [ ! -f project.zip ]; then
+            echo "no project.zip, use repository files"
+            exit 0
+          fi
+          echo "found project.zip, extracting"
+          rm -rf _src && mkdir -p _src
+          unzip -q project.zip -d _src
+          if [ -f "_src/pubspec.yaml" ]; then
+            SRC="_src"
+          else
+            TOP=$(find _src -maxdepth 2 -name pubspec.yaml -print -quit)
+            [ -z "$TOP" ] && { echo "::error::pubspec.yaml not found"; exit 1; }
+            SRC=$(dirname "$TOP")
+          fi
+          echo "project root: $SRC"
+          rsync -a --exclude='.git' --exclude='.github' "$SRC"/ ./
+          test -f lib/main.dart
+          ls -la assets/ || true
+
+      - name: Install Dart dependencies
+        run: flutter pub get
+
+      - name: Generate iOS project
+        env:
+          BUNDLE_ID: ${{ github.event.inputs.bundle_id || 'com.lin.dqquiz' }}
+          DISPLAY_NAME: ${{ github.event.inputs.display_name || '电气刷题' }}
+        run: |
+          set -euo pipefail
+          # flutter create 会重写 lib/main.dart 与 pubspec.yaml，先备份
+          BACKUP=$(mktemp -d)
+          cp -R lib "$BACKUP/lib"
+          cp pubspec.yaml "$BACKUP/pubspec.yaml"
+          if [ -d assets ]; then cp -R assets "$BACKUP/assets"; fi
+
+          TMPGEN=$(mktemp -d)
+          (
+            cd "$TMPGEN"
+            flutter create --platforms=ios \
+              --org "$(echo "$BUNDLE_ID" | cut -d. -f1-2)" \
+              --project-name dq_quiz \
+              --template=app dq_quiz
+          )
+
+          rm -rf ios
+          cp -R "$TMPGEN/dq_quiz/ios" ./ios
+          rm -rf "$TMPGEN"
+
+          # 还原被 flutter create 覆盖的源码与资源
+          rm -rf lib
+          cp -R "$BACKUP/lib" ./lib
+          cp "$BACKUP/pubspec.yaml" ./pubspec.yaml
+          if [ -d "$BACKUP/assets" ]; then
+            rm -rf assets
+            cp -R "$BACKUP/assets" ./assets
+          fi
+
+          # 写显示名（Info.plist 里 CFBundleDisplayName 本来就存在，直接 Set）
+          /usr/libexec/PlistBuddy -c "Set :CFBundleDisplayName $DISPLAY_NAME" \
+            ios/Runner/Info.plist 2>/dev/null || \
+          /usr/libexec/PlistBuddy -c "Add :CFBundleDisplayName string $DISPLAY_NAME" \
+            ios/Runner/Info.plist
+
+          # Bundle ID 只改 Runner target（Debug/Release/Profile 三处），
+          # 不要动 RunnerTests，否则测试 target 会和主 target 撞同一个 ID。
+          sed -i '' "s/PRODUCT_BUNDLE_IDENTIFIER = com\.[^;]*;/PRODUCT_BUNDLE_IDENTIFIER = $BUNDLE_ID;/g" \
+            ios/Runner.xcodeproj/project.pbxproj
+
+          echo "=== Info.plist 关键项 ==="
+          /usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" ios/Runner/Info.plist
+          /usr/libexec/PlistBuddy -c "Print :CFBundleDisplayName" ios/Runner/Info.plist
+          echo "=== pbxproj 里的 Bundle ID ==="
+          grep -o 'PRODUCT_BUNDLE_IDENTIFIER = [^;]*;' ios/Runner.xcodeproj/project.pbxproj | sort -u
+
+          # 确认资源还在（被 flutter create 清掉的话 pubspec 里的 assets 会报错）
+          test -f assets/data.json && echo "assets/data.json present"
+          test -f lib/main.dart && echo "lib/main.dart present"
+
+      - name: Pod install
+        working-directory: ios
+        run: |
+          pod repo update || true
+          pod install --deployment=false
+
+      - name: Analyze (non-blocking report)
+        continue-on-error: true
+        run: flutter analyze || true
+
+      - name: Build iOS (release, no codesign)
+        run: |
+          flutter build ios --release --no-codesign \
+            --build-name=1.0.0 --build-number=1
+
+      - name: Verify built app
+        run: |
+          set -euo pipefail
+          APP="build/ios/iphoneos/Runner.app"
+          [ -d "$APP" ] || { echo "::error::Runner.app not generated"; ls -la build/ios/iphoneos 2>/dev/null || true; exit 1; }
+          echo "=== binary ==="; file "$APP/Runner"
+          echo "=== arch ===";   lipo -archs "$APP/Runner" || true
+          echo "=== size ===";   du -sh "$APP"
+          echo "=== assets in bundle ==="
+          ls -la "$APP/Frameworks/App.framework/flutter_assets/assets/" 2>/dev/null || \
+            find "$APP" -name 'data.json' -maxdepth 6 || true
+
+      - name: Package unsigned IPA
+        run: |
+          set -euo pipefail
+          APP="build/ios/iphoneos/Runner.app"
+          rm -rf build/ipa_payload && mkdir -p build/ipa_payload/Payload build/ipa
+          cp -R "$APP" build/ipa_payload/Payload/
+          ( cd build/ipa_payload && zip -qry dq-quiz-unsigned.ipa Payload )
+          mv build/ipa_payload/dq-quiz-unsigned.ipa build/ipa/
+          ls -lh build/ipa/
+          unzip -l build/ipa/dq-quiz-unsigned.ipa | head -n 15
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: dq-quiz-unsigned-ipa
+          path: build/ipa/dq-quiz-unsigned.ipa
+          retention-days: 30
+          if-no-files-found: error
+
+      - name: Upload logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-logs
+          path: |
+            build/ios/**
+            ios/Podfile.lock
+          retention-days: 7
+          if-no-files-found: ignore
+
+      - name: Write summary
+        if: success()
+        run: |
+          IPA="build/ipa/dq-quiz-unsigned.ipa"
+          SIZE=$(du -h "$IPA" | cut -f1)
+          {
+            echo "## ✅ 电气刷题 ipa 构建成功"
+            echo ""
+            echo "| 项 | 值 |"
+            echo "|---|---|"
+            echo "| 文件 | \`dq-quiz-unsigned.ipa\` |"
+            echo "| 大小 | $SIZE |"
+            echo "| Bundle ID | ${{ github.event.inputs.bundle_id || 'com.lin.dqquiz' }} |"
+            echo ""
+            echo "下载：页面底部 **Artifacts** → \`dq-quiz-unsigned-ipa\`"
+          } >> "$GITHUB_STEP_SUMMARY"
