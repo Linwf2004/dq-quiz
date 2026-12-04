@@ -130,10 +130,21 @@ jobs:
           test -f lib/main.dart && echo "lib/main.dart present"
 
       - name: Pod install
-        working-directory: ios
         run: |
-          pod --version
-          pod install --repo-update
+          # flutter create 不生成 Podfile，先让 flutter 生成并解决依赖
+          if [ ! -f ios/Podfile ]; then
+            echo "Podfile missing -> generating by flutter"
+            flutter build ios --release --no-codesign --config-only || true
+          fi
+          ls -la ios/ | head -n 20
+          if [ -f ios/Podfile ]; then
+            cd ios
+            pod --version
+            pod install --repo-update
+          else
+            echo "::error::ios/Podfile 仍不存在，无法继续"
+            exit 1
+          fi
 
       - name: Analyze (non-blocking report)
         continue-on-error: true
