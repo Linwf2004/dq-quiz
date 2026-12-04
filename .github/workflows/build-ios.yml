@@ -132,8 +132,8 @@ jobs:
       - name: Pod install
         working-directory: ios
         run: |
-          pod repo update || true
-          pod install --deployment=false
+          pod --version
+          pod install --repo-update
 
       - name: Analyze (non-blocking report)
         continue-on-error: true
