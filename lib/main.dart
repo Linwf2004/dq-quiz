@@ -48,7 +48,8 @@ class QCard {
   final String id, sec, q;
   final List<String> a;
   final bool must;
-  QCard(this.id, this.sec, this.q, this.a, this.must);
+  final String lv; // basic / adv / over
+  QCard(this.id, this.sec, this.q, this.a, this.must, this.lv);
 }
 
 class Choice {
@@ -99,7 +100,8 @@ class Bank {
     List<QCard> cs = (j['cards'] as List).map((e) => QCard(
         e['id'], e['sec'], e['q'],
         (e['a'] as List).map((x) => x.toString()).toList(),
-        e['must'] == true)).toList();
+        e['must'] == true,
+        (e['lv'] ?? 'basic').toString())).toList();
     List<Choice> ch = (j['choice'] as List).map((e) => Choice(
         e['id'], e['tag'], e['q'],
         (e['o'] as List).map((x) => x.toString()).toList(),
@@ -294,6 +296,18 @@ class _RootPageState extends State<RootPage> {
   String? error;
   Widget? playing;
   String playingName = '';
+  // 练习范围：basicOnly / basic / all
+  String scope = 'basic';
+
+  bool inScope(QCard c) {
+    if (scope == 'all') return true;
+    if (scope == 'basicOnly') return c.lv == 'basic';
+    return c.lv == 'basic' || c.lv == 'adv';
+  }
+
+  void setScope(String s) {
+    setState(() => scope = s);
+  }
 
   @override
   void initState() {
@@ -324,10 +338,10 @@ class _RootPageState extends State<RootPage> {
     Widget w;
     switch (m) {
       case 'card':
-        w = CardsPage(bank: b, store: store, onChanged: persist);
+        w = CardsPage(bank: b, store: store, onChanged: persist, inScope: inScope);
         break;
       case 'choice':
-        w = ChoicePage(bank: b, store: store, onChanged: persist);
+        w = ChoicePage(bank: b, store: store, onChanged: persist, inScope: inScope);
         break;
       case 'tf':
         w = TfPage(bank: b, store: store, onChanged: persist);
@@ -395,7 +409,14 @@ class _RootPageState extends State<RootPage> {
         child: IndexedStack(
           index: tab,
           children: [
-            HomePage(bank: bank!, store: store, onStart: startMode),
+            HomePage(
+              bank: bank!,
+              store: store,
+              onStart: startMode,
+              scope: scope,
+              inScope: inScope,
+              onScope: setScope,
+            ),
             WrongPage(bank: bank!, store: store, onChanged: persist),
             StatPage(bank: bank!, store: store, onChanged: persist),
             AboutPage(bank: bank!),
@@ -449,17 +470,32 @@ class HomePage extends StatelessWidget {
   final Bank bank;
   final Store store;
   final void Function(String) onStart;
-  const HomePage({super.key, required this.bank, required this.store, required this.onStart});
+  final String scope;
+  final bool Function(QCard) inScope;
+  final void Function(String) onScope;
+  const HomePage({
+    super.key,
+    required this.bank,
+    required this.store,
+    required this.onStart,
+    required this.scope,
+    required this.inScope,
+    required this.onScope,
+  });
 
   @override
   Widget build(BuildContext context) {
-    final total = bank.cards.length;
-    final due = bank.cards.where((c) => store.isDue(c.id)).length;
+    final pool = bank.cards.where(inScope).toList();
+    final total = pool.length;
+    final due = pool.where((c) => store.isDue(c.id)).length;
     final done = total - due;
     final pct = total == 0 ? 0 : (done / total * 100).round();
 
+    final nBasic = bank.cards.where((c) => c.lv == 'basic').length;
+    final nAdv = bank.cards.where((c) => c.lv == 'adv').length;
+
     final modes = [
-      ['card', Icons.layers, '闪卡', '看题想答案，自评三档', '${bank.cards.length}'],
+      ['card', Icons.layers, '闪卡', '看题想答案，自评三档', '$total'],
       ['choice', Icons.check_circle_outline, '选择题', '四选一，错了看解析', '${bank.choice.length}'],
       ['tf', Icons.balance, '判断题', '一句话判对错', '${bank.tf.length}'],
       ['cloze', Icons.edit_note, '填空', '挖掉关键词补全', '${bank.cloze.length}'],
@@ -492,7 +528,9 @@ class HomePage extends StatelessWidget {
                 style: const TextStyle(
                     fontSize: 18, fontWeight: FontWeight.w700, color: Colors.white)),
             const SizedBox(height: 4),
-            Text(due > 0 ? '先过闪卡，再做选择题检验' : '建议做一遍选择题和配对，把记得不牢的挑出来',
+            Text(due > 0
+                    ? '当前范围：${scope == 'basicOnly' ? '仅基础' : (scope == 'all' ? '全部' : '基础+进阶')}'
+                    : '建议做一遍选择题和配对，把记得不牢的挑出来',
                 style: const TextStyle(fontSize: 13, color: Color(0xFF9DB0CF))),
             const SizedBox(height: 14),
             ClipRRect(
@@ -556,12 +594,55 @@ class HomePage extends StatelessWidget {
             );
           }).toList(),
         ),
-        const SizedBox(height: 14),
+        const SizedBox(height: 18),
+        const Text('练习范围',
+            style: TextStyle(fontSize: 12, color: kDim2, letterSpacing: 1)),
+        const SizedBox(height: 8),
+        Row(children: [
+          Expanded(
+            child: _scopeBtn('basicOnly', '仅基础', '$nBasic'),
+          ),
+          const SizedBox(width: 8),
+          Expanded(
+            child: _scopeBtn('basic', '基础+进阶', '${nBasic + nAdv}'),
+          ),
+          const SizedBox(width: 8),
+          Expanded(
+            child: _scopeBtn('all', '全部', '${bank.cards.length}'),
+          ),
+        ]),
+        const SizedBox(height: 12),
         const Center(
-          child: Text('数据离线保存，进度只在这台设备上',
-              style: TextStyle(fontSize: 12, color: kDim2)),
+          child: Text(
+              '助理岗默认「基础+进阶」。超纲题（111/3号报文、单片机、多轴同步）不必背。',
+              textAlign: TextAlign.center,
+              style: TextStyle(fontSize: 12, color: kDim2, height: 1.5)),
         ),
       ],
+    );
+  }
+
+  Widget _scopeBtn(String key, String label, String count) {
+    final on = scope == key;
+    return InkWell(
+      borderRadius: BorderRadius.circular(12),
+      onTap: () => onScope(key),
+      child: Ink(
+        decoration: BoxDecoration(
+          color: on ? const Color(0x223B82F6) : kCard,
+          borderRadius: BorderRadius.circular(12),
+          border: Border.all(color: on ? kAcc : kLine, width: 1.5),
+        ),
+        padding: const EdgeInsets.symmetric(vertical: 10, horizontal: 4),
+        child: Column(children: [
+          Text(label,
+              style: TextStyle(
+                  fontSize: 13, color: on ? kAcc2 : kDim)),
+          const SizedBox(height: 2),
+          Text(count,
+              style: TextStyle(fontSize: 11, color: on ? kAcc2 : kDim2)),
+        ]),
+      ),
     );
   }
 }
@@ -571,7 +652,9 @@ class CardsPage extends StatefulWidget {
   final Bank bank;
   final Store store;
   final Future<void> Function() onChanged;
-  const CardsPage({super.key, required this.bank, required this.store, required this.onChanged});
+  final bool Function(QCard) inScope;
+  const CardsPage({super.key, required this.bank, required this.store,
+      required this.onChanged, required this.inScope});
   @override
   State<CardsPage> createState() => _CardsPageState();
 }
@@ -584,8 +667,9 @@ class _CardsPageState extends State<CardsPage> {
   @override
   void initState() {
     super.initState();
-    var list = widget.bank.cards.where((c) => widget.store.isDue(c.id)).toList();
-    if (list.isEmpty) list = List.of(widget.bank.cards);
+    final pool = widget.bank.cards.where(widget.inScope).toList();
+    var list = pool.where((c) => widget.store.isDue(c.id)).toList();
+    if (list.isEmpty) list = List.of(pool);
     list.shuffle();
     list.sort((a, b) {
       final ma = a.must ? 1 : 0, mb = b.must ? 1 : 0;
@@ -694,7 +778,9 @@ class ChoicePage extends StatefulWidget {
   final Bank bank;
   final Store store;
   final Future<void> Function() onChanged;
-  const ChoicePage({super.key, required this.bank, required this.store, required this.onChanged});
+  final bool Function(QCard) inScope;
+  const ChoicePage({super.key, required this.bank, required this.store,
+      required this.onChanged, required this.inScope});
   @override
   State<ChoicePage> createState() => _ChoicePageState();
 }
@@ -707,7 +793,13 @@ class _ChoicePageState extends State<ChoicePage> {
   @override
   void initState() {
     super.initState();
-    q = List.of(widget.bank.choice)..shuffle();
+    final allowed = <String>{};
+    for (final c in widget.bank.cards) {
+      if (widget.inScope(c)) allowed.add(c.q);
+    }
+    var pool = widget.bank.choice.where((x) => allowed.contains(x.q)).toList();
+    if (pool.isEmpty) pool = List.of(widget.bank.choice);
+    q = List.of(pool)..shuffle();
     q = q.take(15).toList();
   }
 
