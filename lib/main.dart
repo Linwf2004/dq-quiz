@@ -1550,11 +1550,16 @@ class WrongPage extends StatefulWidget {
 }
 
 class _WrongPageState extends State<WrongPage> {
+  /// 记录哪些错题处于展开状态（key 为 wrong map 的完整键）
+  final Set<String> expanded = {};
+
   @override
   Widget build(BuildContext context) {
     final bank = widget.bank;
     final store = widget.store;
-    final keys = store.wrong.keys.toList();
+    final keys = store.wrong.keys.toList()
+      ..sort((a, b) => (store.wrong[b] ?? 0).compareTo(store.wrong[a] ?? 0));
+
     return ListView(
       padding: const EdgeInsets.fromLTRB(16, 12, 16, 24),
       children: [
@@ -1564,6 +1569,9 @@ class _WrongPageState extends State<WrongPage> {
           const Spacer(),
           Tag('${keys.length} 条'),
         ]),
+        const SizedBox(height: 6),
+        const Text('点卡片展开看完整答案',
+            style: TextStyle(fontSize: 12, color: kDim2)),
         const SizedBox(height: 14),
         if (keys.isEmpty)
           const Padding(
@@ -1574,61 +1582,288 @@ class _WrongPageState extends State<WrongPage> {
               Text('还没有错题',
                   style: TextStyle(fontSize: 15, color: kDim2)),
               SizedBox(height: 4),
-              Text('做错的选择题、判断题、填空会收集到这里',
+              Text('做错的题会收集到这里，点开能看完整答案',
                   style: TextStyle(fontSize: 12.5, color: kDim2)),
             ]),
           ),
-        ...keys.map((k) {
-          final parts = k.split('::');
-          final kind = parts[0];
-          final key = parts.sublist(1).join('::');
-          final label = {
-                'card': '闪卡', 'choice': '选择题', 'tf': '判断题',
-                'cloze': '填空', 'match': '配对', 'flow': '流程'
-              }[kind] ??
-              kind;
-          QCard? cd;
-          if (kind == 'card') {
-            for (final c in bank.cards) {
-              if (c.id == key) cd = c;
-            }
-          }
-          return Container(
-            margin: const EdgeInsets.only(bottom: 12),
-            padding: const EdgeInsets.all(16),
-            decoration: BoxDecoration(
-              color: kCard,
-              borderRadius: BorderRadius.circular(16),
-              border: Border.all(color: kLine),
-            ),
-            child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-              Wrap(spacing: 6, children: [
-                Tag(label),
-                Tag('错 ${store.wrong[k]} 次'),
-              ]),
-              const SizedBox(height: 10),
-              Text(key,
-                  style: const TextStyle(
-                      fontSize: 15.5, fontWeight: FontWeight.w600, height: 1.5, color: kTxt)),
-              if (cd != null) ...[
-                const SizedBox(height: 8),
-                ...cd.a.take(3).map((l) => Padding(
-                      padding: const EdgeInsets.only(bottom: 6),
-                      child: Text(l,
-                          style: const TextStyle(
-                              fontSize: 13.5, height: 1.65, color: kDim)),
-                    )),
-              ],
-              const SizedBox(height: 8),
-              PrimaryBtn('已掌握，移出', ghost: true, onTap: () {
-                setState(() => store.clearWrong(kind, key));
-                widget.onChanged();
-              }),
-            ]),
-          );
-        }),
+        ...keys.map((k) => _buildItem(bank, store, k)),
       ],
     );
+  }
+
+  Widget _buildItem(Bank bank, Store store, String k) {
+    final parts = k.split('::');
+    final kind = parts[0];
+    final key = parts.sublist(1).join('::');
+    final isOpen = expanded.contains(k);
+
+    final label = {
+          'card': '闪卡', 'choice': '选择题', 'tf': '判断题',
+          'cloze': '填空', 'match': '配对', 'flow': '流程'
+        }[kind] ??
+        kind;
+
+    // 标题：闪卡的 key 是内部 id，要换成题干
+    String title = key;
+    QCard? cd;
+    if (kind == 'card') {
+      for (final c in bank.cards) {
+        if (c.id == key) {
+          cd = c;
+          title = c.q;
+          break;
+        }
+      }
+    }
+
+    return Container(
+      margin: const EdgeInsets.only(bottom: 12),
+      decoration: BoxDecoration(
+        color: kCard,
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(color: isOpen ? kAcc : kLine, width: 1.2),
+      ),
+      child: InkWell(
+        borderRadius: BorderRadius.circular(16),
+        onTap: () {
+          setState(() {
+            if (isOpen) {
+              expanded.remove(k);
+            } else {
+              expanded.add(k);
+            }
+          });
+        },
+        child: Padding(
+          padding: const EdgeInsets.all(16),
+          child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+            Row(children: [
+              Tag(label),
+              const SizedBox(width: 6),
+              Tag('错 ${store.wrong[k]} 次'),
+              const Spacer(),
+              Text(isOpen ? '收起 ▴' : '展开 ▾',
+                  style: const TextStyle(fontSize: 11, color: kDim2)),
+            ]),
+            const SizedBox(height: 10),
+            Text(title,
+                style: const TextStyle(
+                    fontSize: 15.5,
+                    fontWeight: FontWeight.w600,
+                    height: 1.5,
+                    color: kTxt)),
+            if (isOpen) ...[
+              Container(
+                margin: const EdgeInsets.only(top: 10, bottom: 4),
+                height: 1,
+                color: kLine,
+              ),
+              ..._detail(bank, kind, key, cd),
+            ],
+            const SizedBox(height: 10),
+            PrimaryBtn('已掌握，移出', ghost: true, onTap: () {
+              setState(() {
+                store.clearWrong(kind, key);
+                expanded.remove(k);
+              });
+              widget.onChanged();
+            }),
+          ]),
+        ),
+      ),
+    );
+  }
+
+  /* ---------- 各题型的详情 ---------- */
+  List<Widget> _detail(Bank bank, String kind, String key, QCard? cd) {
+    final out = <Widget>[];
+
+    void label(String t) => out.add(Padding(
+          padding: const EdgeInsets.only(top: 10, bottom: 6),
+          child: Text(t,
+              style: const TextStyle(
+                  fontSize: 11.5,
+                  color: kAcc2,
+                  fontWeight: FontWeight.w600,
+                  letterSpacing: .5)),
+        ));
+
+    void line(String t, {bool bullet = false, Color? color, bool bold = false}) =>
+        out.add(Padding(
+          padding: EdgeInsets.only(bottom: 6, left: bullet ? 12 : 0),
+          child: Text(t,
+              style: TextStyle(
+                  fontSize: 14,
+                  height: 1.7,
+                  color: color ?? kTxt,
+                  fontWeight: bold ? FontWeight.w600 : FontWeight.normal)),
+        ));
+
+    if (kind == 'card') {
+      if (cd != null) {
+        label('完整答案');
+        for (final l in cd.a) {
+          line(l, bullet: true);
+        }
+      } else {
+        line('（题库中未找到这道题）', color: kDim2);
+      }
+      return out;
+    }
+
+    if (kind == 'choice') {
+      Choice? found;
+      for (final x in bank.choice) {
+        if (x.q == key) {
+          found = x;
+          break;
+        }
+      }
+      if (found == null) {
+        line('（未找到该题）', color: kDim2);
+        return out;
+      }
+      final ch = found;
+      label('选项');
+      for (var i = 0; i < ch.o.length; i++) {
+        final right = i == ch.k;
+        out.add(Padding(
+          padding: const EdgeInsets.only(bottom: 7),
+          child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+            Container(
+              width: 22,
+              height: 22,
+              alignment: Alignment.center,
+              decoration: BoxDecoration(
+                color: right ? kOk : kCard2,
+                borderRadius: BorderRadius.circular(6),
+                border: Border.all(color: right ? kOk : kLine),
+              ),
+              child: Text(String.fromCharCode(65 + i),
+                  style: TextStyle(
+                      fontSize: 11,
+                      fontWeight: FontWeight.w700,
+                      color: right ? Colors.black : kDim2)),
+            ),
+            const SizedBox(width: 9),
+            Expanded(
+              child: Text(ch.o[i],
+                  style: TextStyle(
+                      fontSize: 14,
+                      height: 1.5,
+                      color: right ? kOk : kTxt)),
+            ),
+          ]),
+        ));
+      }
+      if (ch.e.isNotEmpty) {
+        label('解析');
+        line(ch.e, color: kDim);
+      }
+      return out;
+    }
+
+    if (kind == 'tf') {
+      Tf? t;
+      for (final x in bank.tf) {
+        if (x.s == key) {
+          t = x;
+          break;
+        }
+      }
+      if (t == null) {
+        line('（未找到该题）', color: kDim2);
+        return out;
+      }
+      label('正确答案');
+      line(t.k ? '对' : '错', color: kOk, bold: true);
+      if (t.e.isNotEmpty) {
+        label('说明');
+        line(t.e, color: kDim);
+      }
+      return out;
+    }
+
+    if (kind == 'cloze') {
+      Cloze? cz;
+      for (final x in bank.cloze) {
+        if (x.q == key) {
+          cz = x;
+          break;
+        }
+      }
+      if (cz == null) {
+        line('（未找到该题）', color: kDim2);
+        return out;
+      }
+      label('答案');
+      line(cz.a, color: kOk, bold: true);
+      if (cz.src.isNotEmpty) {
+        label('出处');
+        line(cz.src, color: kDim2);
+      }
+      return out;
+    }
+
+    if (kind == 'match') {
+      MatchSet? ms;
+      for (final x in bank.match) {
+        if (x.name == key) {
+          ms = x;
+          break;
+        }
+      }
+      if (ms == null) {
+        line('（未找到该组）', color: kDim2);
+        return out;
+      }
+      label('正确配对');
+      for (final p in ms.pairs) {
+        out.add(Padding(
+          padding: const EdgeInsets.only(bottom: 6),
+          child: RichText(
+            text: TextSpan(children: [
+              TextSpan(
+                  text: p.t,
+                  style: const TextStyle(
+                      fontSize: 14,
+                      color: kTxt,
+                      fontWeight: FontWeight.w600,
+                      height: 1.6)),
+              const TextSpan(
+                  text: '  →  ',
+                  style: TextStyle(fontSize: 14, color: kDim2)),
+              TextSpan(
+                  text: p.d,
+                  style: const TextStyle(
+                      fontSize: 14, color: kDim, height: 1.6)),
+            ]),
+          ),
+        ));
+      }
+      return out;
+    }
+
+    if (kind == 'flow') {
+      Flow? f;
+      for (final x in bank.flow) {
+        if (x.q == key) {
+          f = x;
+          break;
+        }
+      }
+      if (f == null) {
+        line('（未找到该题）', color: kDim2);
+        return out;
+      }
+      label('正确顺序');
+      for (var i = 0; i < f.steps.length; i++) {
+        line('${i + 1}. ${f.steps[i]}');
+      }
+      return out;
+    }
+
+    return out;
   }
 }
 
